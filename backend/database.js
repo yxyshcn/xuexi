@@ -2,8 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_FILE = path.join(DATA_DIR, 'xuexi.json');
+const DB_FILE = process.env.XUEXI_DB_FILE || path.join(__dirname, 'data', 'xuexi.json');
+const DATA_DIR = path.dirname(DB_FILE);
 
 // 确保数据目录存在
 if (!fs.existsSync(DATA_DIR)) {
@@ -99,8 +99,23 @@ function ensureDefaults(d) {
   if (changed) saveData();
 }
 
+function getLocalDate(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const y = parts.find(p => p.type === 'year').value;
+  const m = parts.find(p => p.type === 'month').value;
+  const d = parts.find(p => p.type === 'day').value;
+  return `${y}-${m}-${d}`;
+}
+
 function saveData() {
-  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
+  const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpFile, DB_FILE);
 }
 
 function getNextId(table) {
@@ -240,6 +255,9 @@ const db = {
     d.mistakes.push(newMistake);
     saveData();
     return newMistake;
+  },
+  getMistakeById: (id) => {
+    return loadData().mistakes.find(m => m.id === id) || null;
   },
   updateMistake: (id, updates) => {
     const d = loadData();
@@ -455,7 +473,7 @@ const db = {
       points: -redemption.cost,
       source: 'redemption',
       description: `兑换：${redemption.reward_name}`,
-      date: new Date().toISOString().split('T')[0],
+      date: getLocalDate(),
       created_at: new Date().toISOString()
     });
     saveData();
@@ -572,14 +590,13 @@ const db = {
     let streak = 0;
     const today = new Date();
     
-    // 检查今天是否打卡，如果没打卡就从昨天开始算
-    const todayStr = today.toISOString().split('T')[0];
+    // 检查今天是否打卡，如果没打卡就从昨天开始算（按 Asia/Shanghai）
+    const todayStr = getLocalDate(today);
     const startOffset = checkins.includes(todayStr) ? 0 : 1;
     
     for (let i = startOffset; i < 365 + startOffset; i++) {
-      const d = new Date(today);
-      d.setDate(today.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
+      const d = new Date(today.getTime() - i * 86400000);
+      const dateStr = getLocalDate(d);
       if (checkins.includes(dateStr)) {
         streak++;
       } else {
@@ -658,8 +675,16 @@ const db = {
       return { success: false, error: '积分不足' };
     }
 
-    // 扣除积分
-    db.addPoints({ student_id: studentId, points: -avatar.price, source: "avatar_purchase", description: "购买头像: " + avatar.name, date: new Date().toISOString().split("T")[0] });
+    // 原子更新：同一内存事务内扣除积分并记录拥有关系，再单次原子落盘
+    d.points_ledger.push({
+      id: getNextId('points_ledger'),
+      student_id: studentId,
+      points: -avatar.price,
+      source: 'avatar_purchase',
+      description: '购买头像: ' + avatar.name,
+      date: getLocalDate(),
+      created_at: new Date().toISOString()
+    });
 
     // 添加购买记录
     d.student_avatars.push({
@@ -681,4 +706,4 @@ const db = {
   }
 };
 
-module.exports = { loadData, saveData, db };
+module.exports = { loadData, saveData, db, getLocalDate };

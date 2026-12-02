@@ -4,10 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>小石榴学习管理台</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <script src="/xuexi/vendor/Sortable.min.js" defer></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         
@@ -2267,9 +2264,14 @@
             loadCheckinDate();
         }
 
+        let checkinLoadSeq = 0;
+
         async function loadCheckinDate() {
             const date = document.getElementById('checkinDate').value;
             if (!date) return;
+            const seq = ++checkinLoadSeq;
+            // 切换日期立即清空上一日期的评分草稿，防止跨天残留
+            Object.keys(qualityScores).forEach(k => delete qualityScores[k]);
             try {
                 const [checkinRes, subRes] = await Promise.all([
                     fetch(`${API_BASE}/checkins/${date}?student_id=${studentId}`, {
@@ -2279,6 +2281,7 @@
                         headers: { 'Authorization': `Bearer ${token}` }
                     })
                 ]);
+                if (seq !== checkinLoadSeq) return; // 丢弃过期请求，防止旧日期覆盖新日期
                 const data = await checkinRes.json();
                 const submissions = await subRes.json();
                 renderCheckinList(data, submissions || []);
@@ -2290,7 +2293,8 @@
         function renderCheckinList(data, submissions) {
             const container = document.getElementById('checkinListContainer');
 
-            // 初始化 qualityScores 从已保存的数据
+            // 每次渲染前重置当天的 qualityScores，再仅回填当天已保存的评分
+            Object.keys(qualityScores).forEach(k => delete qualityScores[k]);
             data.tasks.forEach(task => {
                 if (task.quality !== null && task.quality !== undefined) {
                     qualityScores[task.id] = task.quality;

@@ -6,23 +6,41 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-const { loadData, saveData, db } = require('./database');
+const { loadData, saveData, db, getLocalDate } = require('./database');
 
-// 辅助函数：获取本地日期（Asia/Shanghai UTC+8）
-function getLocalDate(date = new Date()) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+// 加载同目录下的 .env（零外部依赖，不覆盖已存在的环境变量）
+(function loadEnvFile() {
+  const envPath = path.join(__dirname, '.env');
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+})();
 
 const app = express();
-const PORT = 3003;
-const JWT_SECRET = 'xuexi-xiaoliu-2026-secret';
+const PORT = parseInt(process.env.PORT, 10) || 3003;
+const HOST = process.env.HOST || '127.0.0.1';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error('❌ 缺少环境变量 JWT_SECRET，请在 backend/.env 或运行环境中配置后启动');
+  process.exit(1);
+}
 
 // 中间件
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 // 兼容 /xuexi/api 前缀：本地直连 3003 时前端请求带 /xuexi/api；ECS 由 Nginx 剥前缀，此处不干扰
 app.use((req, res, next) => {
   if (req.url.startsWith('/xuexi/api/')) {
@@ -33,7 +51,10 @@ app.use((req, res, next) => {
 app.use('/xuexi/uploads', express.static(path.join(__dirname, 'uploads')));
 app.use('/xuexi', express.static(path.join(__dirname, '..', 'frontend')));
 
-// 图片上传配置
+// 图片上传配置（仅允许常见图片类型白名单）
+const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     const uploadDir = path.join(__dirname, 'uploads');
@@ -41,11 +62,25 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname);
-    cb(null, `${Date.now()}-${Math.random().toString(36).substr(2, 9)}${ext}`);
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const safeExt = ALLOWED_IMAGE_EXTS.has(ext) ? ext : '.jpg';
+    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 11)}${safeExt}`);
   }
 });
-const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } });
+const upload = multer({
+  storage,
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (ALLOWED_IMAGE_EXTS.has(ext) && ALLOWED_IMAGE_MIMES.has(mime)) {
+      return cb(null, true);
+    }
+    const err = new Error('仅支持 JPG/PNG/WEBP/GIF 图片格式');
+    err.status = 400;
+    cb(err);
+  }
+});
 
 // ============ AI 批改（MiniMax-M3 视觉） ============
 // 从模型输出中提取 JSON：去掉 think 标签 / markdown 代码块，再匹配 { }
@@ -525,19 +560,36 @@ app.post('/api/mistakes', authenticateToken, upload.single('image'), (req, res) 
 });
 
 app.patch('/api/mistakes/:id', authenticateToken, (req, res) => {
-  const { is_corrected } = req.body;
+  const id = parseInt(req.params.id, 10);
+  const mistake = db.getMistakeById(id);
+  if (!mistake) {
+    return res.status(404).json({ error: '错题记录不存在' });
+  }
+  if (req.user.role === 'student' && mistake.student_id !== req.user.id) {
+    return res.status(403).json({ error: '无权修改他人的错题记录' });
+  }
 
+  const { is_corrected } = req.body;
   if (is_corrected) {
-    db.updateMistake(parseInt(req.params.id), { is_corrected: 1, corrected_at: new Date().toISOString() });
+    db.updateMistake(id, { is_corrected: 1, corrected_at: new Date().toISOString() });
   } else {
-    db.updateMistake(parseInt(req.params.id), { is_corrected: 0, corrected_at: null });
+    db.updateMistake(id, { is_corrected: 0, corrected_at: null });
   }
 
   res.json({ success: true });
 });
 
 app.delete('/api/mistakes/:id', authenticateToken, (req, res) => {
-  const success = db.deleteMistake(parseInt(req.params.id));
+  const id = parseInt(req.params.id, 10);
+  const mistake = db.getMistakeById(id);
+  if (!mistake) {
+    return res.status(404).json({ error: '错题记录不存在' });
+  }
+  if (req.user.role === 'student' && mistake.student_id !== req.user.id) {
+    return res.status(403).json({ error: '无权删除他人的错题记录' });
+  }
+
+  const success = db.deleteMistake(id);
   res.json({ success });
 });
 
@@ -738,55 +790,71 @@ function initDefaultRewards() {
 
 // ============ 积分 API ============
 
-// 批量评分（家长给某天作业打质量分，同时计算每日积分）
+// 批量评分（家长给某天作业打质量分，并从当天全部有效评分重算每日积分）
 app.post('/api/checkins/quality', authenticateToken, requireParent, (req, res) => {
   const { date, scores, student_id } = req.body;
   // scores: [{ task_id, quality }]  quality: 0/1/2
-  if (!date || !Array.isArray(scores) || !student_id) {
-    return res.status(400).json({ error: '缺少日期、评分或学生ID' });
+  const studentId = parseInt(student_id, 10);
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Array.isArray(scores) || scores.length === 0 || !Number.isInteger(studentId)) {
+    return res.status(400).json({ error: '日期格式、评分列表或学生ID无效' });
+  }
+
+  const seenTaskIds = new Set();
+  const normalized = [];
+  for (const s of scores) {
+    const taskId = Number(s?.task_id);
+    const q = Number(s?.quality);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      return res.status(400).json({ error: '存在无效的任务ID' });
+    }
+    if (seenTaskIds.has(taskId)) {
+      return res.status(400).json({ error: `任务 ${taskId} 重复提交评分` });
+    }
+    if (!Number.isInteger(q) || q < 0 || q > 2) {
+      return res.status(400).json({ error: '评分必须是 0、1 或 2 的整数' });
+    }
+    seenTaskIds.add(taskId);
+    normalized.push({ task_id: taskId, quality: q });
   }
 
   const d = loadData();
-  let dailyTotal = 0;
-  const results = [];
-
-  scores.forEach(s => {
-    const q = parseInt(s.quality);
-    if (q < 0 || q > 2) return;
-    // 更新 checkin 的 quality
+  const updated = [];
+  for (const item of normalized) {
     const checkin = d.checkins.find(c =>
-      c.student_id === parseInt(student_id) && c.task_id === parseInt(s.task_id) && c.date === date
+      c.student_id === studentId && c.task_id === item.task_id && c.date === date
     );
     if (checkin) {
-      checkin.quality = q;
-      dailyTotal += q;
-      results.push({ task_id: s.task_id, quality: q });
+      checkin.quality = item.quality;
+      updated.push({ task_id: item.task_id, quality: item.quality });
     }
-  });
-  saveData();
+  }
 
-  // 检查当天是否已有 daily 积分记录，有则更新，没有则新增
-  const existingDaily = d.points_ledger.filter(e =>
-    e.student_id === parseInt(student_id) && e.date === date && e.source === 'daily'
-  );
-  // 删除旧的 daily 记录
+  if (updated.length === 0) {
+    return res.status(404).json({ error: '未找到当天对应的打卡任务记录' });
+  }
+
+  // 增量更新后，从当天该学生所有有效评分重算日积分，保证任务分与总分严格一致
+  const allDayScored = d.checkins
+    .filter(c => c.student_id === studentId && c.date === date && Number.isInteger(c.quality) && c.quality >= 0 && c.quality <= 2)
+    .map(c => ({ task_id: c.task_id, quality: c.quality }));
+  const dailyTotal = allDayScored.reduce((sum, c) => sum + c.quality, 0);
+
   d.points_ledger = d.points_ledger.filter(e =>
-    !(e.student_id === parseInt(student_id) && e.date === date && e.source === 'daily')
+    !(e.student_id === studentId && e.date === date && e.source === 'daily')
   );
-  // 写入新的
   d.points_ledger.push({
     id: d._meta.nextId.points_ledger++,
-    student_id: parseInt(student_id),
+    student_id: studentId,
     points: dailyTotal,
     source: 'daily',
-    description: `${date} 作业积分（${scores.length}项）`,
+    description: `${date} 作业积分（${allDayScored.length}项）`,
     date,
-    details: results,
+    details: allDayScored,
     created_at: new Date().toISOString()
   });
   saveData();
 
-  res.json({ success: true, daily_total: dailyTotal, scores: results });
+  res.json({ success: true, daily_total: dailyTotal, scores: allDayScored, updated });
 });
 
 // 查询积分余额
@@ -1257,63 +1325,29 @@ app.use((err, req, res, next) => {
 // ============ 启动 ============
 
 loadData(); // 初始化数据库
-initDefaultRewards(); // 初始化默认奖励
-
-app.listen(PORT, () => {
-  console.log(`🚀 小石榴学习管理系统后端运行在 http://localhost:${PORT}`);
-});
-
 // 自定义积分修改（加分/减分）
 app.post('/api/points/custom', authenticateToken, requireParent, (req, res) => {
   const { student_id, points, reason } = req.body;
-  if (!student_id || points === undefined || !reason) {
-    return res.status(400).json({ error: '缺少学生ID、积分数量或原因' });
+  const studentId = parseInt(student_id, 10);
+  const pointsNum = Number(points);
+  if (!Number.isInteger(studentId) || !Number.isInteger(pointsNum) || pointsNum === 0 || !reason || !String(reason).trim()) {
+    return res.status(400).json({ error: '请提供有效的学生ID、非零整数积分和原因' });
   }
-  
+
   const d = loadData();
-  const studentId = parseInt(student_id);
-  const pointsNum = parseInt(points);
-  const date = new Date().toISOString().split('T')[0];
-  
-  // 添加积分流水记录
+  const date = getLocalDate();
+
   d.points_ledger.push({
     id: d._meta.nextId.points_ledger++,
     student_id: studentId,
     points: pointsNum,
     source: 'custom',
-    description: reason,
+    description: String(reason).trim(),
     date,
     created_at: new Date().toISOString()
   });
   saveData();
-  
-  res.json({ success: true, message: '积分修改成功' });
-});
 
-// 自定义积分修改（加分/减分）
-app.post('/api/points/custom', authenticateToken, requireParent, (req, res) => {
-  const { student_id, points, reason } = req.body;
-  if (!student_id || points === undefined || !reason) {
-    return res.status(400).json({ error: '缺少学生ID、积分数量或原因' });
-  }
-  
-  const d = loadData();
-  const studentId = parseInt(student_id);
-  const pointsNum = parseInt(points);
-  const date = new Date().toISOString().split('T')[0];
-  
-  // 添加积分流水记录
-  d.points_ledger.push({
-    id: d._meta.nextId.points_ledger++,
-    student_id: studentId,
-    points: pointsNum,
-    source: 'custom',
-    description: reason,
-    date,
-    created_at: new Date().toISOString()
-  });
-  saveData();
-  
   res.json({ success: true, message: '积分修改成功' });
 });
 
@@ -1420,39 +1454,40 @@ app.post('/api/outfits/:id/purchase', authenticateToken, (req, res) => {
     return res.status(400).json({ error: '金币不足', balance, price: outfit.price });
   }
   
-  // 扣除积分
-  db.addPoints({
+  // 原子更新：同一内存事务内扣除积分并记录拥有关系，再单次原子落盘
+  d.points_ledger.push({
+    id: d._meta.nextId.points_ledger++,
     student_id: studentId,
     points: -outfit.price,
     source: 'outfit_purchase',
     description: '购买服装: ' + outfit.name,
-    date: getLocalDate()
+    date: getLocalDate(),
+    created_at: new Date().toISOString()
   });
-  
-  // 添加购买记录
+
   if (!d.student_outfits) d.student_outfits = [];
+  if (!d._meta.nextId.student_outfits) d._meta.nextId.student_outfits = 1;
   d.student_outfits.push({
     id: d._meta.nextId.student_outfits++,
     student_id: studentId,
     outfit_id: outfitId,
     purchased_at: new Date().toISOString()
   });
-  
+
   saveData();
-  
+
   const newBalance = db.getPointsBalance(studentId);
   res.json({ success: true, new_balance: newBalance, outfit });
 });
 
 // 获取学生当前装扮
 app.get('/api/students/outfit', authenticateToken, (req, res) => {
-  const studentId = req.user.role === 'student' ? req.user.id : parseInt(req.query.student_id);
+  const studentId = req.user.role === 'student' ? req.user.id : parseInt(req.query.student_id, 10);
   const d = loadData();
-  
+
   const currentOutfit = (d.student_current_outfit || []).find(co => co.student_id === studentId);
-  
+
   if (!currentOutfit) {
-    // 返回默认装扮（全部null）
     return res.json({
       student_id: studentId,
       hair: null,
@@ -1463,45 +1498,76 @@ app.get('/api/students/outfit', authenticateToken, (req, res) => {
       accessory: null
     });
   }
-  
+
   res.json(currentOutfit);
 });
 
-// 设置学生当前装扮
+const VALID_OUTFIT_SLOTS = ['hair', 'top', 'bottom', 'shoes', 'hat', 'accessory'];
+
+// 设置学生当前装扮（校验部位白名单、所有权与分类匹配）
 app.put('/api/students/outfit', authenticateToken, (req, res) => {
-  const studentId = req.user.role === 'student' ? req.user.id : parseInt(req.body.student_id);
-  const { hair, top, bottom, shoes, hat, accessory } = req.body;
+  const studentId = req.user.role === 'student' ? req.user.id : parseInt(req.body.student_id, 10);
   const d = loadData();
-  
-  // 验证所有服装是否已购买
-  const outfitIds = [hair, top, bottom, shoes, hat, accessory].filter(id => id !== null);
-  for (const outfitId of outfitIds) {
-    const owned = (d.student_outfits || []).some(so => 
+  const nextSlots = {};
+
+  for (const slot of VALID_OUTFIT_SLOTS) {
+    const rawVal = req.body[slot];
+    if (rawVal === null || rawVal === undefined || rawVal === '') {
+      nextSlots[slot] = null;
+      continue;
+    }
+    const outfitId = Number(rawVal);
+    if (!Number.isInteger(outfitId) || outfitId <= 0) {
+      return res.status(400).json({ error: `无效的服装ID (${slot})` });
+    }
+    const outfit = (d.outfits || []).find(o => o.id === outfitId);
+    if (!outfit) {
+      return res.status(400).json({ error: '服装不存在', outfit_id: outfitId });
+    }
+    if (outfit.category && outfit.category !== slot) {
+      return res.status(400).json({ error: `服装分类不匹配：期望 ${slot}，实际 ${outfit.category}`, outfit_id: outfitId });
+    }
+    const owned = (d.student_outfits || []).some(so =>
       so.student_id === studentId && so.outfit_id === outfitId
     );
     if (!owned) {
       return res.status(400).json({ error: '未拥有该服装', outfit_id: outfitId });
     }
+    nextSlots[slot] = outfitId;
   }
-  
-  // 查找或创建当前装扮记录
+
   let currentOutfit = (d.student_current_outfit || []).find(co => co.student_id === studentId);
-  
   if (!currentOutfit) {
     if (!d.student_current_outfit) d.student_current_outfit = [];
     currentOutfit = { student_id: studentId };
     d.student_current_outfit.push(currentOutfit);
   }
-  
-  // 更新装扮
-  currentOutfit.hair = hair || null;
-  currentOutfit.top = top || null;
-  currentOutfit.bottom = bottom || null;
-  currentOutfit.shoes = shoes || null;
-  currentOutfit.hat = hat || null;
-  currentOutfit.accessory = accessory || null;
-  
+
+  for (const slot of VALID_OUTFIT_SLOTS) {
+    currentOutfit[slot] = nextSlots[slot];
+  }
+
   saveData();
-  
   res.json({ success: true, outfit: currentOutfit });
 });
+
+// 全局上传与错误兜底中间件
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: '图片大小超过 15MB 限制' });
+  }
+  if (err && err.status === 400) {
+    return res.status(400).json({ error: err.message });
+  }
+  console.error('服务错误:', err);
+  res.status(500).json({ error: '服务器内部错误' });
+});
+
+if (require.main === module) {
+  initDefaultRewards();
+  app.listen(PORT, HOST, () => {
+    console.log(`🚀 小石榴学习管理系统后端运行在 http://${HOST}:${PORT}`);
+  });
+}
+
+module.exports = { app, initDefaultRewards };

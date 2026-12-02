@@ -5,3 +5,6 @@ backend/uploads/
 .DS_Store
 frontend/uploads/
 frontend/*.bak*
+.env
+backend/.env
+*.tmp

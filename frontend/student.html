@@ -4,9 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>小石榴的学习</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800;900&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
     <style>
 /* 纸娃娃换装系统样式 */
 .dressup-container {
@@ -1837,28 +1834,45 @@ async function unequipOutfit(category) {
     }
 }
 
-// 渲染角色
+const VALID_OUTFIT_SLOTS = ['hair', 'top', 'bottom', 'shoes', 'hat', 'accessory'];
+
+function getLocalDate(date = new Date()) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// 渲染角色（严格只遍历 6 个合法服装部位，避免 student_id 等字段误叠图层）
 function renderCharacter() {
     const display = document.getElementById('characterDisplay');
     // 移除旧的服装图层
     display.querySelectorAll('.outfit-layer-img').forEach(el => el.remove());
-    
-    // 按z_index排序
-    const equippedItems = Object.entries(currentOutfit)
-        .filter(([category, id]) => id !== null)
-        .map(([category, id]) => {
-            const outfit = allOutfits.find(o => o.id === id);
-            return outfit;
-        })
-        .filter(o => o)
+
+    // 仅遍历合法服装部位并按 z_index 排序
+    const equippedItems = VALID_OUTFIT_SLOTS
+        .map(slot => currentOutfit ? currentOutfit[slot] : null)
+        .filter(id => id !== null && id !== undefined)
+        .map(id => allOutfits.find(o => o.id === id))
+        .filter(Boolean)
         .sort((a, b) => a.z_index - b.z_index);
-    
+
     // 添加服装图层
     equippedItems.forEach(outfit => {
         const img = document.createElement('img');
         img.className = 'outfit-layer-img';
         img.src = outfit.image_url;
-        img.alt = outfit.name;
+        img.alt = outfit.name || '';
+        img.loading = 'lazy';
         img.style.zIndex = outfit.z_index;
         display.appendChild(img);
     });
@@ -1965,17 +1979,47 @@ document.addEventListener('click', function(e) {
             reader.readAsDataURL(file);
         });
 
+        async function compressImageIfNeeded(file, maxSide = 1600, quality = 0.82) {
+            if (!file || !file.type.startsWith('image/') || file.size < 400 * 1024) return file;
+            try {
+                const img = await new Promise((resolve, reject) => {
+                    const el = new Image();
+                    const url = URL.createObjectURL(file);
+                    el.onload = () => { URL.revokeObjectURL(url); resolve(el); };
+                    el.onerror = (err) => { URL.revokeObjectURL(url); reject(err); };
+                    el.src = url;
+                });
+                let { width, height } = img;
+                if (width > maxSide || height > maxSide) {
+                    const ratio = Math.min(maxSide / width, maxSide / height);
+                    width = Math.round(width * ratio);
+                    height = Math.round(height * ratio);
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = width;
+                canvas.height = height;
+                canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+                if (!blob || blob.size >= file.size) return file;
+                const safeName = (file.name || 'homework').replace(/\.[^.]+$/, '') + '.jpg';
+                return new File([blob], safeName, { type: 'image/jpeg' });
+            } catch (e) {
+                return file;
+            }
+        }
+
         async function uploadSubmission() {
             const fileInput = document.getElementById('submitFileInput');
             if (!fileInput.files[0]) { alert('请先选择照片'); return; }
             const btn = document.getElementById('submitBtn');
             btn.disabled = true;
-            btn.textContent = '提交中...';
-            const fd = new FormData();
-            fd.append('image', fileInput.files[0]);
-            fd.append('task_id', submitTaskId);
-            fd.append('date', new Date().toISOString().split('T')[0]);
+            btn.textContent = '压缩并提交中...';
             try {
+                const uploadFile = await compressImageIfNeeded(fileInput.files[0]);
+                const fd = new FormData();
+                fd.append('image', uploadFile);
+                fd.append('task_id', submitTaskId);
+                fd.append('date', getLocalDate());
                 const res = await fetch(`${API_BASE}/submissions`, {
                     method: 'POST',
                     headers: { 'Authorization': `Bearer ${token}` },
@@ -1988,13 +2032,14 @@ document.addEventListener('click', function(e) {
                 }
                 showSubmitResult(data);
                 loadTodayTasks(); // 刷新今日任务显示已提交状态
-            loadCurrentAvatar();
+                loadCurrentAvatar();
             } catch (e) {
                 alert('提交失败：网络错误，请检查网络后重试');
                 console.error(e);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '提交作业';
             }
-            btn.disabled = false;
-            btn.textContent = '提交作业';
         }
 
         function showSubmitResult(sub) {
@@ -2002,32 +2047,30 @@ document.addEventListener('click', function(e) {
             box.style.display = 'block';
             const ai = sub.ai_result;
             if (ai && ai.status === 'graded') {
-                const total = ai.total || 0;
-                const correct = ai.correct || 0;
+                const total = Number(ai.total) || 0;
+                const correct = Number(ai.correct) || 0;
                 const wrong = (ai.questions || []).filter(q => !q.correct);
                 if (total > 0 && correct === total) {
-                    // 全对
                     box.innerHTML = `<div style="margin-top:12px;padding:16px;background:#f6fff6;border:1px solid #d4edda;border-radius:8px;text-align:center;">
                         <div style="font-size:22px;">🎉</div>
                         <div style="font-size:16px;font-weight:700;color:#2e7d32;margin-top:4px;">太棒了！全部答对（${total}题）！</div>
                         <div style="font-size:13px;color:#888;margin-top:4px;">继续保持哦~</div>
                     </div>`;
                 } else {
-                    // 有错误：只显示错题，不给答案
                     let html = `<div style="margin-top:12px;padding:12px;background:#fff8f3;border:1px solid #f5d5b5;border-radius:8px;">
                         <div style="font-size:14px;font-weight:700;color:#e67e22;">📊 共 ${total} 题 · 答对 ${correct} 题${wrong.length ? ` · ${wrong.length} 题需要订正` : ''}</div>
                         <div style="font-size:12px;color:#aaa;margin-top:2px;">${sub.mistake_added ? '📝 错题已加入错题本' : '订正后记得重新提交哦'}</div>`;
                     wrong.forEach(q => {
                         html += `<div style="margin-top:8px;padding:8px 10px;background:#fff;border:1px solid #f5c6cb;border-radius:6px;font-size:13px;color:#c0392b;">
-                            ❌ ${q.q || ''} <span style="color:#e67e22;">= ${q.student_answer || '未作答'}</span>
-                            ${q.note ? `<div style="font-size:12px;color:#aaa;margin-top:2px;">${q.note}</div>` : ''}
+                            ❌ ${escapeHtml(q.q || '')} <span style="color:#e67e22;">= ${escapeHtml(q.student_answer || '未作答')}</span>
+                            ${q.note ? `<div style="font-size:12px;color:#aaa;margin-top:2px;">${escapeHtml(q.note)}</div>` : ''}
                         </div>`;
                     });
                     html += '</div>';
                     box.innerHTML = html;
                 }
             } else if (ai && ai.status === 'failed') {
-                box.innerHTML = `<div style="margin-top:12px;padding:12px;background:#fff3f3;border:1px solid #f5c6cb;border-radius:8px;font-size:13px;color:#c0392b;">⚠️ AI 批改失败：${ai.error || '未知错误'}。照片已保存，可重新提交。</div>`;
+                box.innerHTML = `<div style="margin-top:12px;padding:12px;background:#fff3f3;border:1px solid #f5c6cb;border-radius:8px;font-size:13px;color:#c0392b;">⚠️ AI 批改失败：${escapeHtml(ai.error || '未知错误')}。照片已保存，可重新提交。</div>`;
             } else {
                 box.innerHTML = `<div style="margin-top:12px;padding:12px;background:#f0f7ff;border:1px solid #bee5eb;border-radius:8px;font-size:13px;color:#0c5460;">📷 作业已提交，棒棒哒！</div>`;
             }
@@ -2048,7 +2091,7 @@ document.addEventListener('click', function(e) {
 
         async function loadTodayTasks() {
             try {
-                const today = new Date().toISOString().split('T')[0];
+                const today = getLocalDate();
                 const [taskRes, subRes] = await Promise.all([
                     fetch(`${API_BASE}/checkins/today`, { headers: { 'Authorization': `Bearer ${token}` } }),
                     fetch(`${API_BASE}/submissions?date=${today}`, { headers: { 'Authorization': `Bearer ${token}` } })
@@ -2149,7 +2192,7 @@ document.addEventListener('click', function(e) {
         }
 
         async function toggleTask(taskId, completed) {
-            const today = new Date().toISOString().split('T')[0];
+            const today = getLocalDate();
             try {
                 await fetch(`${API_BASE}/checkins`, {
                     method: 'POST',
